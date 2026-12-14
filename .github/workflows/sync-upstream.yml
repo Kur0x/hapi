@@ -1,0 +1,89 @@
+name: Sync upstream tiann/hapi
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout internal-testflight
+        uses: actions/checkout@v4
+        with:
+          ref: internal-testflight
+          fetch-depth: 0
+
+      - name: Sync from tiann/hapi main
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/tiann/hapi.git
+          git fetch upstream main
+
+          NEW_COMMITS=$(git rev-list --count HEAD..upstream/main)
+          echo "New upstream commits: $NEW_COMMITS"
+          if [ "$NEW_COMMITS" -eq 0 ]; then
+            echo "Already up to date with tiann/hapi main."
+            exit 0
+          fi
+
+          # Merge upstream/main without committing yet so we can keep our
+          # workflow directory and signing settings intact.
+          set +e
+          git merge --no-commit --no-ff upstream/main
+          MERGE_EXIT=$?
+          set -e
+
+          # Always keep our .github/workflows untouched so GITHUB_TOKEN
+          # never fails on workflow permission checks and upstream CI stays off.
+          git rm -rf --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
+          git checkout HEAD -- .github/workflows
+
+          # If project.pbxproj conflicted, take upstream's version and re-apply
+          # our Team ID and Bundle IDs cleanly.
+          if git diff --name-only --diff-filter=U | grep -qx 'ios/Hapi.xcodeproj/project.pbxproj'; then
+            git checkout --theirs -- ios/Hapi.xcodeproj/project.pbxproj
+            git add ios/Hapi.xcodeproj/project.pbxproj
+          fi
+
+          # Check if any other merge conflicts remain.
+          REMAINING=$(git diff --name-only --diff-filter=U)
+          if [ -n "$REMAINING" ]; then
+            echo "Unresolved merge conflicts:"
+            echo "$REMAINING"
+            exit 1
+          fi
+
+          # Ensure Team ID and Bundle IDs stay pinned to our internal app.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("ios/Hapi.xcodeproj/project.pbxproj")
+          text = p.read_text(encoding="utf-8")
+          text = text.replace("DEVELOPMENT_TEAM = XJB862F92W;", "DEVELOPMENT_TEAM = 7PY3UUMXYF;")
+          text = text.replace("PRODUCT_BUNDLE_IDENTIFIER = run.hapi.app;", "PRODUCT_BUNDLE_IDENTIFIER = com.kur0x.hapidev;")
+          text = text.replace(
+              "PRODUCT_BUNDLE_IDENTIFIER = run.hapi.app.HapiNotificationService;",
+              "PRODUCT_BUNDLE_IDENTIFIER = com.kur0x.hapidev.HapiNotificationService;",
+          )
+          assert "DEVELOPMENT_TEAM = 7PY3UUMXYF;" in text, "Missing Team ID"
+          assert "PRODUCT_BUNDLE_IDENTIFIER = com.kur0x.hapidev;" in text, "Missing App Bundle ID"
+          assert "PRODUCT_BUNDLE_IDENTIFIER = com.kur0x.hapidev.HapiNotificationService;" in text, "Missing Extension Bundle ID"
+          assert "XJB862F92W" not in text, "Upstream Team ID leaked"
+          assert "run.hapi.app;" not in text, "Upstream Bundle ID leaked"
+          p.write_text(text, encoding="utf-8")
+          PY
+
+          git add ios/Hapi.xcodeproj/project.pbxproj
+          git commit -m "chore: sync upstream tiann/hapi main ($(git rev-parse --short upstream/main))"
+          git push origin internal-testflight
